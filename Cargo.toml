@@ -1,0 +1,22 @@
+[package]
+name = "digraph_analysis"
+version = "0.1.0"
+edition = "2021"
+description = "Directed-graph dependency analyses: simple-cycle detection and parallel refresh schedules"
+default-run = "digraph_analysis"
+
+# No external crates: everything (including the random number generator used
+# for graph generation) is implemented on top of the standard library, so the
+# project builds offline.
+[dependencies]
+
+[[bin]]
+name = "digraph_analysis"
+path = "src/main.rs"
+
+[[bin]]
+name = "gen_graphs"
+path = "src/bin/gen_graphs.rs"
+
+[profile.release]
+opt-level = 3

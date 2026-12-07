@@ -1,0 +1,438 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.4cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{parskip}
+
+\setlist{itemsep=2pt, topsep=4pt}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\edge}[2]{\code{#1}\,$\to$\,\code{#2}}
+
+\title{\textbf{CS-2102 Assignment 6}\\[4pt]\large Directed-Graph Dependency Analysis: Report on Design Decisions}
+\author{Alibha De}
+\date{6 December 2026}
+
+\begin{document}
+\maketitle
+
+\noindent This report explains the main decisions behind my Rust implementation of the two
+dependency analyses (cycle detection and refresh schedules): which data structures I used,
+which algorithms I picked (and why), how cycles are handled before scheduling, and what the
+code produced on the two provided graphs. Build and run instructions are in
+\code{README.md}; the full outputs are in \code{output\_graph1.txt} and \code{output\_graph2.txt}.
+
+%-------------------------------------------------------------------------------
+\section{Representing the graph}
+
+\subsection{Use of Adjacency Lists: }
+
+I store the graph as a vector of adjacency lists: \code{adj[u]} is a \code{Vec<usize>}
+holding every $v$ with an edge $u \to v$.
+
+The deciding factor was sparsity. Graph~2 has 300 nodes but only 492 edges. A matrix would
+need $300 \times 300 = 90{,}000$ cells, and fewer than 1\% of them would be used. Adjacency
+lists take $O(V + E)$ memory instead of $O(V^2)$.
+
+The more critical factor is speed. Every algorithm in this project weighs on
+one operation: going through all successors of $u$. With lists, that costs only $u$'s
+out-degree. So DFS, Tarjan and Kahn's algorithm all run in $O(V + E)$ on lists, as compared to $O(V^2)$ on a matrix.
+
+Matrices do answer ``is there an edge $u \to v$?'' in $O(1)$.
+But that query isn't used for the most part. Each list is kept
+\textbf{sorted}, so the check is a binary search ($O(\log d)$ for out-degree $d$). Sorting
+also has two other benefits:
+\begin{itemize}
+  \item \textbf{No duplicate edges.} Inserting an edge that's already there is detected and
+        ignored, so a repeated line in the input can't create a parallel edge.
+  \item \textbf{Deterministic output.} Successors are always visited in the same order, so
+        cycles and schedules come out identically on every run. That makes it easier to
+        check and compare outputs while testing.
+\end{itemize}
+
+\subsection{Nodes as plain integers}
+
+Nodes are numbered $0,\dots,N-1$ in the input, so I used \code{usize} directly as the node
+type (\code{type NodeId = usize}). Any per-node information (visited flags,
+in-degree, component number) can then be a plain \code{Vec} indexed by the node, which is
+much faster and simpler than a \code{HashMap}. Edges are \code{(usize, usize)} tuples and a
+cycle is a \code{Vec<usize>} listing its nodes in order; a self-loop is the one-element
+cycle \code{[u]}.
+
+\subsection{Using a trait instead of a concrete type}
+
+I wrote the algorithms against a small trait, \code{DirectedGraph}, instead of against the
+adjacency-list struct directly. Only two pieces of information are needed: number
+of nodes and the successor list of a node. Everything else (the edge list, predecessor
+lists, self-loops, isolated nodes) has a default implementation built on those two.
+
+This keeps the algorithms independent of how the graph is stored. I also put edge insertion and
+deletion in a separate trait, \code{EditableGraph}, so the analysis functions only ever get
+read access to the graph they're analysing.
+
+%-------------------------------------------------------------------------------
+\section{Cycle detection}
+
+There were to problem statements to solve: whether the graph is acyclic, and ``every cycle found,
+listed node by node''. 
+
+\subsection{Cycle Detection: Depth-first search with three colours}
+
+Each node is \emph{white} (not visited yet), \emph{grey} (on the current DFS path) or
+\emph{black} (finished). A directed graph has a cycle exactly when the DFS finds an edge into
+a \textbf{grey} node, because that edge leads back to a visited node on the current path. This runs
+in $O(V + E)$ time and returns an example cycle; for graph~1 it gives
+$12 \to 18 \to 10 \to 12$.
+
+This also applies in the case of self-loops: while $u$ is being explored it's grey, so the edge
+$u \to u$ is an edge into a grey node.
+
+\textbf{Iterative, not recursive.} The DFS is written with an explicit stack instead of
+recursion. A recursive DFS goes as deep as the longest path, and a long chain
+can overflow Rust's call stack. It wouldn't on these graphs, the input size shouldn't limit correctness. One of my tests runs the analysis on a 300{,}000-node ring to
+check this.
+
+\subsection{Listing every cycle: Johnson's algorithm}
+
+Finding one cycle isn't enough, because the output must list all of them. I listed the
+\textbf{simple} cycles (no repeated node), since any longer closed walk is just simple
+cycles joined together.
+
+Using \textbf{Johnson's algorithm} instead of DFS: Intuitively, DFS
+finds each cycle once per node on it, and can explore an exponential number of dead-end
+paths. Johnson's algorithm outputs each simple cycle exactly once
+and takes $O\big((V + E)(C + 1)\big)$ time for $C$ cycles, so cost depends on how many
+cycles there actually are, not on how many paths it might have explored.
+
+Before running Johnson, the graph is split into \textbf{strongly connected components (SCCs)}
+using Tarjan's algorithm (also iterative, $O(V + E)$). Every cycle lies entirely inside one
+SCC, because all nodes on a cycle can reach each other. So the cycle search only needs to run
+inside SCCs that actually contain a cycle: those with more than one node, or a single node
+with a self-loop. In graph~2 only 13 SCCs contain cycles (sizes 27, 12, 9, 8, 8, 5, 4, 3, 2,
+1, 1, 1, 1); the remaining nodes never enter the cycle search.
+
+\textbf{Limit on the number of cycles.} A graph can have exponentially many simple cycles, so listing all of them
+can be practically impossible. \code{--max-cycles} option (default 1{,}000{,}000) makes sure that if the
+limit is reached, the output says the list is incomplete and the program still makes the
+graph acyclic correctly. The provided graphs are far below the
+limit: 5 and 26 cycles.
+
+\textbf{Readable listing.} Each cycle is rotated to start at its smallest node, and the list
+is sorted by length and then by node numbers. Without this, the same cycle could be printed
+as $10 \to 12 \to 18$, $12 \to 18 \to 10$ or $18 \to 10 \to 12$ depending on where the search
+started, making the output hard to compare between runs.
+
+%-------------------------------------------------------------------------------
+\section{How cycles are handled before scheduling}
+
+
+The refresh schedule says which nodes must be recomputed, and in what order, when a node
+changes. On a cycle there is no valid order: if $a \to b \to a$, then $b$ has to wait for
+$a$ and $a$ has to wait for $b$. So the schedule is only defined on a DAG, and both provided
+graphs contain cycles.
+
+\subsection{Design: }
+
+The program:
+\begin{enumerate}
+  \item reports every simple cycle,
+  \item deletes edges until no cycle is left, never more than one per cycle,
+  \item computes the schedules on the resulting acyclic graph, after checking that it really
+        is acyclic.
+\end{enumerate}
+
+To choose the edges, I used a \textbf{greedy rule}: repeatedly delete the edge that lies on
+the most cycles that aren't broken yet (ties go to the smallest edge, for deterministic
+output). A well-chosen edge can break several cycles at once, so fewer dependencies are
+thrown away. In graph~1, deleting \edge{18}{10} breaks cycles 3 and 4 together, so 4 edges
+are enough for 5 cycles. In graph~2, \edge{147}{148} lies on three cycles; overall 19 edges
+break all 26 cycles. Every deleted edge breaks at least one cycle, so the ``at most one edge
+per cycle'' condition always holds. The output prints each deleted edge and which cycles it
+breaks, so the reader can check it.
+
+\subsection{Limitations}\label{sec:limits}
+
+\begin{itemize}
+  \item \textbf{Greedy isn't guaranteed to be optimal.} However, it is fast and, on these graphs,
+        removes noticeably fewer edges than one per cycle.
+\end{itemize}
+
+The alternative was to \textbf{collapse each SCC into a single ``super-node''} refreshed as
+one unit. That keeps every dependency, but the schedule becomes coarser: in graph~2, 27 nodes
+would be treated as a single block. The assignment suggests
+breaking one edge per cycle, and edge deletion also keeps a separate schedule for every individual
+node.
+
+%-------------------------------------------------------------------------------
+\section{Refresh schedules}
+
+\subsection{What a schedule means}
+
+I read an edge $u \to v$ as ``$v$ depends on $u$'': when $u$ changes, $v$ must be
+recomputed. So when node $x$ changes, the nodes to refresh are exactly the nodes
+\textbf{reachable} from $x$. The schedule groups them into \textbf{steps}: every node in a
+step depends only on $x$ and on nodes in earlier steps. Nodes in the same step don't depend
+on each other, so they can be refreshed in parallel, and each step starts after the previous
+one finishes.
+
+\subsection{Longest path, not shortest path}
+
+The obvious idea is breadth-first search, putting each node in the step equal to its shortest
+distance from $x$. That's wrong. Take the edges $x \to a$, $x \to b$, $b \to a$: BFS puts both
+$a$ and $b$ in step 1, but $a$ depends on $b$, so $a$ would be recomputed with $b$'s old value.
+
+The correct step for a node is the length of the \textbf{longest} path from $x$ to it. Then
+every node it depends on is in an earlier step. This gives the fewest steps possible: a
+node at the end of a chain of length $k$ can't be refreshed before step $k$. I have a test for
+exactly this three-node example.
+
+\subsection{Kahn's algorithm on the reachable part}
+
+To compute the longest-path steps for a node $x$:
+\begin{enumerate}
+  \item Find every node reachable from $x$ (breadth-first search).
+  \item For each reachable node, count its incoming edges from other reachable nodes
+        (its in-degree in that subgraph).
+  \item Run Kahn's topological sort one layer at a time. The first step is every node whose
+        only dependency is $x$. Removing a step lowers the in-degrees of its successors, and
+        the nodes that reach zero form the next step.
+\end{enumerate}
+A node only enters a step once all of its predecessors are done. The cost is proportional to the nodes reachable from $x$ and their edges,
+not the whole graph. Within each step the nodes are sorted, for readable and repeatable
+output.
+
+
+
+%-------------------------------------------------------------------------------
+\section{Data structures inside the algorithms}\label{sec:ds}
+
+Note: throughout, ``array'' means a \code{Vec} with one slot per
+node, indexed by node number, which is possible because nodes are plain integers (Section~1.2).
+
+\subsection{Depth-first search without recursion}
+
+\textbf{Structures.}
+\begin{itemize}
+  \item \code{color}: one byte per node, white/grey/black.
+  \item \code{path}: the nodes on the current DFS path, in order. This is the explicit
+        replacement for the recursion stack.
+  \item \code{next}: kept in parallel with \code{path}; \code{next[i]} is the index of the next
+        successor of \code{path[i]} still to be tried.
+  \item \code{pos}: for each grey node, its position in \code{path}.
+\end{itemize}
+
+\textbf{How it works.} A recursive DFS remembers two things per call: which
+node it is in, and how far through that node's successor list it's got. \code{path} and
+\code{next} store exactly those two things. Each loop iteration looks at the top of
+\code{path}: if that node still has an untried successor $w$, the counter in \code{next} is
+advanced and $w$ is handled; otherwise the node is finished, coloured black, and popped. This
+behaves identically to the recursive version, but depth is limited by heap memory,
+not by the call stack.
+
+When the successor $w$ is grey, a cycle has been found, and \code{pos} is what makes reporting
+it cheap. Since $w$ is grey, it is somewhere on \code{path}, and \code{pos[w]} says where. The
+cycle is simply the slice \code{path[pos[w]..]}, copied in time proportional to the cycle's
+length, with no search back through the path.
+
+\subsection{Tarjan's algorithm for SCCs}
+
+\textbf{Structures.}
+\begin{itemize}
+  \item \code{index}: the order in which each node was first reached.
+  \item \code{low}: the smallest \code{index} the node can reach through its DFS subtree plus
+        at most one edge back to a node that is still unassigned to a component.
+  \item A \textbf{node stack} of visited nodes not yet assigned to a component, plus an
+        \code{on\_stack} boolean array mirroring it.
+  \item A \textbf{call stack} of \code{(node, next successor index)} pairs, used the same way
+        as \code{path}/\code{next} above.
+  \item \code{comp\_of}: the component number of each node, filled in as components are found.
+\end{itemize}
+
+\textbf{How it works.} When a node $v$ finishes, its \code{low} value says how far back it can
+reach. If $\code{low}[v] = \code{index}[v]$, nothing below $v$ can reach a node above it, so
+$v$ is the root of a component, and that component is exactly the nodes above $v$ on the node
+stack. They are popped off together. When a successor $w$ has already been visited, its
+\code{index} only counts towards \code{low[v]} if $w$ is still on the node stack, meaning it
+hasn't been assigned to an earlier, finished component.
+
+\textbf{\code{on\_stack}:}  ``is $w$ still on the stack?''
+is asked for every edge. Scanning the stack would take time proportional to its size,
+making the whole algorithm $O(V \cdot E)$ in the worst case. The boolean array answers it in
+$O(1)$, keeping Tarjan at $O(V + E)$.
+
+\textbf{\code{comp\_of}:} After Tarjan runs, the cycle search needs to know, for every edge
+$u \to w$, whether $w$ is in the same component as $u$. \code{comp\_of} makes that a single
+array lookup.
+
+\subsection{Johnson's algorithm: the blocked set and the B-lists}
+
+\textbf{Structures.}
+\begin{itemize}
+  \item \textbf{Local renumbering:} each component is copied into its own small graph with
+        nodes $0,\dots,k-1$, where $k$ is the component size, in the same order as the original
+        node numbers. All the arrays below then have size $k$ rather than $N$.
+  \item \code{blocked}: one boolean per node.
+  \item \code{blist} (Johnson's ``B-lists''): for each node $w$, a list of nodes waiting for
+        $w$ to become unblocked.
+  \item A stack of \textbf{frames}, each holding a node, its next successor index, and a
+        \code{found} flag saying whether any cycle was found through this node.
+  \item \code{path}: the current path from the start node $s$.
+\end{itemize}
+
+\textbf{How it works.} Johnson finds all cycles through a start node $s$, then removes $s$ and
+repeats with the next start node, so each cycle is found exactly once (from its smallest node).
+Within one start node, it walks paths from $s$ looking for edges back to $s$; every such edge
+closes a cycle, which is \code{path} at that moment.
+
+The
+\code{blocked} array helps avoid repeated work:
+\begin{itemize}
+  \item A node is blocked when it is pushed onto the path, so the path can't revisit it.
+  \item When the search leaves a node $v$ \emph{with} \code{found} set (some cycle went through
+        $v$), $v$ is unblocked, because it may be part of further cycles via other routes.
+  \item When the search leaves $v$ \emph{without} finding a cycle, $v$ stays blocked: as long
+        as the nodes it leads to stay blocked, exploring $v$ again would find nothing. 
+\end{itemize}
+Unblocking a node therefore cascades through the B-lists. The program does this with a small
+explicit stack (\code{unblock\_stack}) rather than recursion: pop a node, unblock it, and push
+everything in its B-list. The \code{found} flag in each frame is passed up to the parent frame
+when the frame is popped, so a node knows whether a cycle was found anywhere below it.
+
+This blocking scheme is what gives Johnson its $O\big((V + E)(C + 1)\big)$ bound: between two
+consecutive cycles, no node is explored twice without being unblocked first.
+
+\textbf{Choosing start nodes.} Before each start node, the program runs Tarjan again, only on
+the nodes numbered at least the current lower bound. The next start node $s$ is the smallest
+node lying in a component with more than one node (so it is on a cycle), and the search is
+limited to that component (the \code{in\_sub} array marks its nodes). This skips start nodes
+that can't be on any remaining cycle.
+
+\subsection{Greedy cycle breaking:}
+
+\textbf{Structures.}
+\begin{itemize}
+  \item \code{by\_edge}: a \code{BTreeMap} from each edge to the list of cycles (by number) that
+        use it. This is an inverted index: the cycle list says which edges each cycle has; this
+        says which cycles each edge is on.
+  \item \code{count}: a \code{BTreeMap} from each edge to the number of cycles it is on that
+        are \emph{not yet broken}.
+  \item \code{alive}: one boolean per cycle, and \code{remaining}, the number still unbroken.
+\end{itemize}
+
+\textbf{How it works.} While \code{remaining} $> 0$: pick the edge with the highest
+\code{count} and delete it. Then, using \code{by\_edge}, go through every cycle on that edge.
+For each one that is still alive, mark it broken, and lower the \code{count} of every edge on
+that cycle by one, since none of those edges needs to be deleted for this cycle any more.
+Without the inverted index, finding the cycles on the chosen edge would mean scanning every
+cycle in each round.
+
+\textbf{Why a \code{BTreeMap}.} Edges are pairs of nodes, so a plain array indexed by edge
+would need $V^2$ slots, almost all unused. Only
+edges that are actually on some cycle are stored. I chose a \code{BTreeMap} over a
+\code{HashMap} because it keeps edges in sorted order, so ties in \code{count} are always
+broken by the smallest edge and the deleted edges are the same on every run.
+
+\textbf{Cost.} Each cycle is broken once, and when it is broken each of its edges is updated
+once, so all the updates together cost about the total length of all cycles times $O(\log E)$.
+
+\subsection{The scheduler's reusable arrays}\label{sec:sched-ds}
+
+\textbf{Structures.}
+\begin{itemize}
+  \item \code{order}: the nodes reachable from $x$, in the order found. It is used as the
+        breadth-first search queue too: a \code{head} index marks the next node to process,
+        so nothing is ever removed and the finished vector is the reachable set.
+  \item \code{indegree}: for each reachable node, the number of its incoming edges from other
+        reachable nodes that haven't been processed yet.
+  \item \code{seen\_epoch} and an \code{epoch} counter.
+  \item The schedule itself is a list of steps, each step a list of nodes; a node's step
+        number is its position in the outer list.
+\end{itemize}
+
+\textbf{How it works.} The breadth-first search fills \code{order}. A second pass over the
+edges leaving those nodes fills \code{indegree}. Kahn's algorithm then builds the steps: the
+next step is the set of nodes whose \code{indegree} drops to zero while the current step's
+outgoing edges are removed. Since a node only reaches zero after all its predecessors have been
+placed, it lands exactly at its longest distance from $x$.
+
+\textbf{The epoch trick.} \code{seen\_epoch} and \code{indegree} have one slot per node of the
+whole graph, but each schedule only touches the reachable nodes. Each schedule increments \code{epoch}, and a node counts as
+``seen'' only if \code{seen\_epoch[v]} equals the current epoch. Old values left over from
+earlier schedules are automatically treated as unseen, and \code{indegree[v]} is reset at the
+moment $v$ is first seen. The work per schedule is then proportional to what it actually
+reaches.
+
+
+%-------------------------------------------------------------------------------
+\section{Output format}
+
+The assignment asks for the full output with nothing trimmed, which for graph~2 is 300
+schedules. I organised it so it can still be read without getting lost:
+\begin{itemize}
+  \item \textbf{A summary at the top}: whether there are cycles, how many edges were deleted,
+        and the largest and longest schedules.
+  \item \textbf{Three numbered parts}: graph facts, cycle detection (every cycle, plus which
+        cycles each deleted edge breaks), and the refresh schedules.
+  \item \textbf{One table per node}, one row per step, with a count column. Long steps wrap
+        onto extra rows instead of producing very long lines.
+  \item The run time goes to standard error, so the report itself is byte-for-byte identical
+        between runs.
+\end{itemize}
+
+%-------------------------------------------------------------------------------
+\section{Results on the provided graphs}
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+ & \code{graph1\_simple\_50} & \code{graph2\_complex\_300} \\
+\midrule
+Nodes / edges                     & 50 / 65                & 300 / 492 \\
+Self-loops / isolated nodes       & 1 / 2                  & 4 / 9 \\
+SCCs containing a cycle           & 4                      & 13 \\
+Simple cycles                     & 5 (lengths 1--4)       & 26 (lengths 1--27) \\
+Edges deleted to break them       & 4                      & 19 \\
+Nodes with nothing to refresh     & 11                     & 72 \\
+Largest refresh set               & node 2 $\to$ 32 nodes  & node 1 $\to$ 171 nodes \\
+Most steps in one schedule        & node 0 $\to$ 11 steps  & node 263 $\to$ 26 steps \\
+Widest single step                & 4 nodes                & 25 nodes \\
+Run time (release build)          & under 1 ms             & about 4 ms \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The 25-node step in graph~2 shows why grouping matters: after node~1 changes, step~10 alone
+can refresh 25 nodes at the same time.
+
+%-------------------------------------------------------------------------------
+\section{Testing}
+
+I used Claude to write 20 automated tests (\code{cargo test}). The most useful ones compare my algorithms
+against simple brute-force versions on many random graphs:
+\begin{itemize}
+  \item \textbf{Cycles:} on random small graphs, the set of cycles from Johnson's algorithm
+        matches a brute-force DFS search exactly. Every listed cycle uses real edges and
+        repeats no node.
+  \item \textbf{Known counts:} a ring has exactly one cycle, disjoint rings give one each,
+        acyclic structures (path, tree, grid) give none, and a complete directed graph gives
+        exactly the number predicted by the formula.
+  \item \textbf{Schedules:} on random DAGs, every schedule contains exactly the reachable
+        nodes, every edge between two scheduled nodes goes from an earlier step to a later
+        one, and no node is placed later than necessary (each has a predecessor in the step
+        just before it).
+  \item \textbf{Edge cases:} the example from the assignment, self-loops and two-node cycles,
+        the longest-path vs.\ shortest-path example, a truncated cycle listing, and a
+        300{,}000-node ring to check there's no stack overflow.
+\end{itemize}
+
+\vspace{1em}
+\noindent\textit{AI use: this project's code was written with help from an
+AI assistant (Claude), as permitted for this assignment. I wrote the contents of this report myself, but used Claude to format it into a LaTeX document. }
+
+\end{document}
